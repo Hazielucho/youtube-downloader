@@ -8,6 +8,7 @@ A lightweight, interactive Python terminal tool for downloading YouTube videos a
 - **Qualities sorted lowest to highest** — Lists video resolutions from `144p` up to `1080p`/`4K` (with FPS and estimated file size), and audio bitrates from `64 kbps` to `320 kbps` for MP3 or native stream bitrates for `m4a`/`webm`.
 - **Custom filenames** — Prompts for the output filename (or press `Enter` to use the sanitized video title), with overwrite protection.
 - **Automatic save folder** — Creates a `Saved Videos` folder right next to `downloader.py` regardless of where you run the script from.
+- **Automatic dependency version check** — On startup, checks installed versions of all packages in `requirements.txt` (including `yt-dlp-ejs` and `deno`) against PyPI and offers to upgrade outdated dependencies automatically via `pip`.
 - **Zero manual tool setup** — Bundles FFmpeg (`imageio-ffmpeg`) for HD video/audio merging & MP3 conversion, and Deno (`yt-dlp[default,deno]`) for YouTube's JavaScript challenges.
 
 ## Requirements
@@ -57,6 +58,13 @@ python downloader.py
 ==================================================
          YouTube Terminal Downloader
 ==================================================
+
+Checking dependencies...
+  Checking version of: yt-dlp ... 2026.12.12 (up to date)
+  Checking version of: yt-dlp-ejs ... 0.9.0 (up to date)
+  Checking version of: deno ... 2.9.9 (up to date)
+  Checking version of: imageio-ffmpeg ... 0.8.2 (up to date)
+
 Save folder: .../youtube-downloader/Saved Videos
 FFmpeg:      Available (HD video merging & MP3 enabled)
 JS Runtime:  Available (deno)

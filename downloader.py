@@ -7,27 +7,53 @@ prompts for format, quality, and output filename, and saves the file to a
 
 from __future__ import annotations
 
+import importlib
+import importlib.metadata
+import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    import yt_dlp
-except ImportError:
-    print("Error: 'yt-dlp' is not installed.")
-    print("Install dependencies with: pip install -r requirements.txt")
-    sys.exit(1)
-
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SAVE_DIR = SCRIPT_DIR / "Saved Videos"
+REQUIREMENTS_FILE = SCRIPT_DIR / "requirements.txt"
+DEFAULT_REQUIREMENTS = (
+    "yt-dlp[default,deno]>=2026.1.0",
+    "imageio-ffmpeg>=0.5.1",
+)
+PYPI_TIMEOUT_SECONDS = 4.0
 
 MP3_BITRATES = [64, 128, 192, 256, 320]
 INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+REQUIREMENT_LINE_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([^\]]+)\])?(.*)$"
+)
+VERSION_RE = re.compile(
+    r"^\s*(?:(\d+)!)?(\d+(?:\.\d+)*)"
+    r"(?:[-._]?(a|alpha|b|beta|c|rc|pre|preview)[-._]?(\d*))?"
+    r"(?:[-._]?(?:post|rev|r)[-._]?(\d*))?"
+    r"(?:[-._]?dev[-._]?(\d*))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _import_yt_dlp() -> Any | None:
+    """Import yt_dlp lazily so dependency checks and upgrades can run first."""
+    try:
+        import yt_dlp
+
+        return yt_dlp
+    except ImportError:
+        return None
 
 
 @dataclass
@@ -63,6 +89,465 @@ class FormatGroup:
         if lowest == highest:
             return f"{lowest} ({count} {unit})"
         return f"{lowest} to {highest} ({count} {unit})"
+
+
+@dataclass
+class DependencySpec:
+    """Represents a required package parsed from requirements.txt (or its key extras)."""
+
+    name: str
+    specifier: str = ""
+    raw: str = ""
+    is_extra: bool = False
+    parent: str | None = None
+    parent_extra: str | None = None
+    allow_independent_upgrade: bool = False
+
+
+@dataclass
+class DependencyCheckResult:
+    """Result of checking a dependency's installed and latest available versions."""
+
+    spec: DependencySpec
+    installed: str | None
+    latest: str | None
+    status: str
+    needs_update: bool
+    message: str
+
+
+def _normalize_pkg_name(name: str) -> str:
+    """Normalize a Python package distribution name per PEP 503."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _parse_version_key(version_str: str) -> tuple[Any, ...] | None:
+    """Parse a PEP 440-like version string into a comparable tuple."""
+    match = VERSION_RE.match(version_str.split("+", 1)[0])
+    if not match:
+        return None
+
+    epoch = int(match.group(1) or 0)
+    release = [int(part) for part in match.group(2).split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+
+    pre_tag = (match.group(3) or "").lower()
+    pre_num = int(match.group(4) or 0) if pre_tag else 0
+    post_raw = match.group(5)
+    dev_raw = match.group(6)
+
+    if pre_tag in ("a", "alpha"):
+        pre_rank = -3
+    elif pre_tag in ("b", "beta"):
+        pre_rank = -2
+    elif pre_tag in ("c", "rc", "pre", "preview"):
+        pre_rank = -1
+    else:
+        pre_rank = 0
+
+    if pre_tag:
+        stage = (pre_rank, pre_num, -1 if dev_raw is not None else 0, int(dev_raw or 0))
+    elif dev_raw is not None:
+        stage = (-4, 0, -1, int(dev_raw or 0))
+    elif post_raw is not None:
+        stage = (1, int(post_raw or 0), 0, 0)
+    else:
+        stage = (0, 0, 0, 0)
+
+    return (epoch, tuple(release), stage)
+
+
+def compare_versions(v1: str, v2: str) -> int:
+    """Compare two version strings: return -1 if v1 < v2, 0 if equal, 1 if v1 > v2."""
+    k1 = _parse_version_key(v1)
+    k2 = _parse_version_key(v2)
+    if k1 is not None and k2 is not None:
+        return -1 if k1 < k2 else (1 if k1 > k2 else 0)
+    s1, s2 = v1.strip(), v2.strip()
+    return -1 if s1 < s2 else (1 if s1 > s2 else 0)
+
+
+def version_satisfies(installed: str, specifier: str) -> bool:
+    """Check whether an installed version satisfies a comma-separated PEP 440 specifier."""
+    if not specifier.strip():
+        return True
+
+    for clause in specifier.split(","):
+        clause = clause.strip()
+        if not clause:
+            continue
+        match = re.match(r"^(===|==|!=|>=|<=|~=|>|<)\s*(.+)$", clause)
+        if not match:
+            continue
+        op, target = match.group(1), match.group(2).strip()
+
+        if op in ("==", "!=") and target.endswith(".*"):
+            prefix = [int(p) for p in target[:-2].split(".") if p.isdigit()]
+            inst_key = _parse_version_key(installed)
+            if inst_key is not None and prefix:
+                inst_release = list(inst_key[1])
+                while len(inst_release) < len(prefix):
+                    inst_release.append(0)
+                matches = inst_release[: len(prefix)] == prefix
+            else:
+                matches = installed.startswith(target[:-1])
+            if (op == "==" and not matches) or (op == "!=" and matches):
+                return False
+            continue
+
+        if op == "~=":
+            if compare_versions(installed, target) < 0:
+                return False
+            parts = [int(p) for p in target.split(".") if p.isdigit()]
+            if len(parts) >= 2:
+                upper_parts = parts[:-1]
+                upper_parts[-1] += 1
+                upper = ".".join(str(p) for p in upper_parts)
+                if compare_versions(installed, upper) >= 0:
+                    return False
+            continue
+
+        if op == "===":
+            if installed.strip() != target:
+                return False
+            continue
+
+        cmp_val = compare_versions(installed, target)
+        if op == "==" and cmp_val != 0:
+            return False
+        if op == "!=" and cmp_val == 0:
+            return False
+        if op == ">=" and cmp_val < 0:
+            return False
+        if op == "<=" and cmp_val > 0:
+            return False
+        if op == ">" and cmp_val <= 0:
+            return False
+        if op == "<" and cmp_val >= 0:
+            return False
+
+    return True
+
+
+def _is_exact_pin(specifier: str) -> bool:
+    """Return True if a specifier pins an exact version (e.g. '==0.9.0')."""
+    for clause in specifier.split(","):
+        clause = clause.strip()
+        if clause.startswith("==") and not clause.endswith(".*"):
+            return True
+    return False
+
+
+def parse_requirements(req_path: Path = REQUIREMENTS_FILE) -> list[DependencySpec]:
+    """Parse package requirements from requirements.txt (falling back to defaults)."""
+    if req_path.exists():
+        lines = req_path.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = list(DEFAULT_REQUIREMENTS)
+
+    specs: list[DependencySpec] = []
+    seen: set[str] = set()
+
+    def _add(spec: DependencySpec) -> None:
+        norm = _normalize_pkg_name(spec.name)
+        if norm not in seen:
+            seen.add(norm)
+            specs.append(spec)
+
+    for raw_line in lines:
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        req_part = line.split(";", 1)[0].strip()
+        match = REQUIREMENT_LINE_RE.match(req_part)
+        if not match:
+            continue
+
+        pkg_name = match.group(1)
+        extras_raw = match.group(2) or ""
+        extras = {e.strip().lower() for e in extras_raw.split(",") if e.strip()}
+        specifier = match.group(3).strip()
+
+        _add(
+            DependencySpec(
+                name=pkg_name,
+                specifier=specifier,
+                raw=req_part,
+                is_extra=False,
+            )
+        )
+
+        # Include critical runtime extras declared on yt-dlp (e.g. yt-dlp[default,deno])
+        if _normalize_pkg_name(pkg_name) == "yt-dlp":
+            if "default" in extras:
+                _add(
+                    DependencySpec(
+                        name="yt-dlp-ejs",
+                        raw="yt-dlp-ejs",
+                        is_extra=True,
+                        parent=pkg_name,
+                        parent_extra="default",
+                    )
+                )
+            if "deno" in extras:
+                _add(
+                    DependencySpec(
+                        name="deno",
+                        raw="deno",
+                        is_extra=True,
+                        parent=pkg_name,
+                        parent_extra="deno",
+                        allow_independent_upgrade=True,
+                    )
+                )
+
+    return specs
+
+
+def get_installed_version(package_name: str) -> str | None:
+    """Return the installed version of a Python distribution, or None if missing."""
+    try:
+        return importlib.metadata.version(package_name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _get_parent_specifier(
+    parent_package: str, child_package: str, parent_extra: str | None = None
+) -> str:
+    """Inspect a parent package's Requires-Dist metadata for a child's version constraint."""
+    try:
+        requires = importlib.metadata.requires(parent_package) or []
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+    target_norm = _normalize_pkg_name(child_package)
+    for entry in requires:
+        req_part, _, marker = entry.partition(";")
+        match = REQUIREMENT_LINE_RE.match(req_part.strip())
+        if not match:
+            continue
+        if _normalize_pkg_name(match.group(1)) != target_norm:
+            continue
+        if parent_extra:
+            extra_match = re.search(r"""extra\s*==\s*['"]([^'"]+)['"]""", marker)
+            if extra_match and extra_match.group(1).strip().lower() != parent_extra.lower():
+                continue
+        return match.group(3).strip()
+    return ""
+
+
+def fetch_latest_pypi_version(
+    package_name: str, timeout: float = PYPI_TIMEOUT_SECONDS
+) -> str | None:
+    """Query PyPI JSON API for the latest published version of a package."""
+    url = f"https://pypi.org/pypi/{package_name}/json"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "youtube-terminal-downloader/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            version = data.get("info", {}).get("version")
+            return str(version) if version else None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def upgrade_dependencies(
+    req_path: Path = REQUIREMENTS_FILE, extra_packages: list[str] | None = None
+) -> bool:
+    """Upgrade required dependencies using pip in the active Python environment."""
+    cmd = [sys.executable, "-m", "pip", "install", "--upgrade"]
+    if req_path.exists():
+        cmd.extend(["-r", str(req_path)])
+    else:
+        cmd.extend(DEFAULT_REQUIREMENTS)
+
+    if extra_packages:
+        cmd.extend(extra_packages)
+
+    print("\nUpdating dependencies...", flush=True)
+    try:
+        completed = subprocess.run(cmd, check=False)
+    except OSError as exc:
+        print(f"Failed to run pip: {exc}")
+        return False
+
+    if completed.returncode == 0:
+        importlib.invalidate_caches()
+        print("Dependencies updated successfully!\n")
+        return True
+
+    print(
+        "\nAutomatic update failed. Please run manually:\n"
+        "  pip install --upgrade -r requirements.txt\n"
+    )
+    return False
+
+
+def check_dependencies(
+    req_path: Path = REQUIREMENTS_FILE, interactive: bool = True
+) -> list[DependencyCheckResult]:
+    """Check installed versions of required packages against requirements.txt and PyPI."""
+    specs = parse_requirements(req_path)
+    if not specs:
+        return []
+
+    print("\nChecking dependencies...")
+
+    effective_specs: dict[str, str] = {}
+    pinned_flags: dict[str, bool] = {}
+    for spec in specs:
+        eff = spec.specifier
+        if not eff and spec.parent:
+            eff = _get_parent_specifier(spec.parent, spec.name, spec.parent_extra)
+        effective_specs[spec.name] = eff
+        pinned_flags[spec.name] = _is_exact_pin(eff)
+
+    # Fetch PyPI latest versions concurrently for non-pinned packages
+    to_fetch = [spec.name for spec in specs if not pinned_flags[spec.name]]
+    results: list[DependencyCheckResult] = []
+    results_by_norm: dict[str, DependencyCheckResult] = {}
+
+    with ThreadPoolExecutor(max_workers=max(1, min(4, len(to_fetch)))) as pool:
+        futures = {
+            name: pool.submit(fetch_latest_pypi_version, name) for name in to_fetch
+        }
+
+        for spec in specs:
+            print(f"  Checking version of: {spec.name} ... ", end="", flush=True)
+            installed = get_installed_version(spec.name)
+            eff_spec = effective_specs[spec.name]
+            is_pinned = pinned_flags[spec.name]
+            latest = futures[spec.name].result() if spec.name in futures else None
+
+            if installed is None:
+                msg = f"not installed (latest: {latest})" if latest else "not installed"
+                res = DependencyCheckResult(
+                    spec=spec,
+                    installed=None,
+                    latest=latest,
+                    status="missing",
+                    needs_update=True,
+                    message=msg,
+                )
+            elif is_pinned:
+                if version_satisfies(installed, eff_spec):
+                    parent_res = (
+                        results_by_norm.get(_normalize_pkg_name(spec.parent))
+                        if spec.parent
+                        else None
+                    )
+                    if parent_res and parent_res.needs_update:
+                        msg = f"{installed} (pinned by {spec.parent})"
+                        status = "pinned"
+                    else:
+                        msg = f"{installed} (up to date)"
+                        status = "up_to_date"
+                    res = DependencyCheckResult(
+                        spec=spec,
+                        installed=installed,
+                        latest=None,
+                        status=status,
+                        needs_update=False,
+                        message=msg,
+                    )
+                else:
+                    res = DependencyCheckResult(
+                        spec=spec,
+                        installed=installed,
+                        latest=None,
+                        status="below_required",
+                        needs_update=True,
+                        message=f"{installed} (required: {eff_spec})",
+                    )
+            else:
+                spec_ok = version_satisfies(installed, eff_spec) if eff_spec else True
+                if latest is not None:
+                    if compare_versions(installed, latest) < 0:
+                        res = DependencyCheckResult(
+                            spec=spec,
+                            installed=installed,
+                            latest=latest,
+                            status="update_available",
+                            needs_update=True,
+                            message=f"{installed} (update available: {latest})",
+                        )
+                    elif not spec_ok:
+                        res = DependencyCheckResult(
+                            spec=spec,
+                            installed=installed,
+                            latest=latest,
+                            status="below_required",
+                            needs_update=True,
+                            message=f"{installed} (required: {eff_spec})",
+                        )
+                    else:
+                        res = DependencyCheckResult(
+                            spec=spec,
+                            installed=installed,
+                            latest=latest,
+                            status="up_to_date",
+                            needs_update=False,
+                            message=f"{installed} (up to date)",
+                        )
+                else:
+                    if not spec_ok:
+                        res = DependencyCheckResult(
+                            spec=spec,
+                            installed=installed,
+                            latest=None,
+                            status="below_required",
+                            needs_update=True,
+                            message=f"{installed} (below required {eff_spec})",
+                        )
+                    else:
+                        res = DependencyCheckResult(
+                            spec=spec,
+                            installed=installed,
+                            latest=None,
+                            status="offline",
+                            needs_update=False,
+                            message=f"{installed} (could not check PyPI)",
+                        )
+
+            print(res.message)
+            results.append(res)
+            results_by_norm[_normalize_pkg_name(spec.name)] = res
+
+    outdated = [r for r in results if r.needs_update]
+    if outdated:
+        print("\nSome dependencies are missing or outdated.")
+        if interactive:
+            try:
+                answer = input("Update now using pip? (y/n): ").strip().lower()
+            except EOFError:
+                answer = "n"
+
+            if answer in ("y", "yes"):
+                extra_to_upgrade = [
+                    r.spec.name
+                    for r in outdated
+                    if r.spec.allow_independent_upgrade and not pinned_flags[r.spec.name]
+                ]
+                upgrade_dependencies(req_path, extra_packages=extra_to_upgrade)
+            else:
+                print(
+                    "Skipping update. You can update manually anytime with:\n"
+                    "  pip install --upgrade -r requirements.txt\n"
+                )
+        else:
+            print("Run: pip install --upgrade -r requirements.txt\n")
+    else:
+        print()
+
+    return results
 
 
 def find_ffmpeg() -> str | None:
@@ -474,6 +959,12 @@ def fetch_video_info(
     url: str, js_runtimes: dict[str, dict[str, str]] | None = None
 ) -> dict[str, Any]:
     """Retrieve metadata and available streams for a YouTube URL."""
+    yt_dlp = _import_yt_dlp()
+    if yt_dlp is None:
+        raise RuntimeError(
+            "'yt-dlp' is not installed. Run: pip install -r requirements.txt"
+        )
+
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -497,6 +988,12 @@ def download_selection(
     js_runtimes: dict[str, dict[str, str]] | None = None,
 ) -> Path:
     """Download the chosen format/quality into SAVE_DIR and return the final file path."""
+    yt_dlp = _import_yt_dlp()
+    if yt_dlp is None:
+        raise RuntimeError(
+            "'yt-dlp' is not installed. Run: pip install -r requirements.txt"
+        )
+
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
     outtmpl = str(SAVE_DIR / f"{filename_stem}.%(ext)s")
 
@@ -616,13 +1113,25 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+    print("=" * 50)
+    print("         YouTube Terminal Downloader")
+    print("=" * 50)
+
+    try:
+        check_dependencies(REQUIREMENTS_FILE, interactive=True)
+    except KeyboardInterrupt:
+        print("\n\nCancelled. Goodbye!")
+        return
+
+    if _import_yt_dlp() is None:
+        print("Error: 'yt-dlp' is not installed.")
+        print("Install dependencies with: pip install -r requirements.txt")
+        sys.exit(1)
+
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
     ffmpeg_path = find_ffmpeg()
     js_runtimes = find_js_runtimes()
 
-    print("=" * 50)
-    print("         YouTube Terminal Downloader")
-    print("=" * 50)
     print(f"Save folder: {SAVE_DIR}")
     if ffmpeg_path:
         print("FFmpeg:      Available (HD video merging & MP3 enabled)")
