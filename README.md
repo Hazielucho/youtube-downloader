@@ -78,7 +78,7 @@ Available Formats:
   4. m4a   (Audio only   ) - 48 kbps to 128 kbps (2 qualities)
   5. webm  (Audio only   ) - 50 kbps to 160 kbps (3 qualities)
 
-Select a format (1-5): 1
+Select a format (1-5, or 'c' to cancel): 1
 
 Available Qualities for MP4 (Video + Audio) [lowest -> highest]:
   1. 144p       (30fps | ~6.6 MB)
@@ -88,9 +88,9 @@ Available Qualities for MP4 (Video + Audio) [lowest -> highest]:
   5. 720p       (30fps | ~31.0 MB)
   6. 1080p      (30fps | ~77.0 MB)
 
-Select a quality (1-6): 6
+Select a quality (1-6, 'b' to go back, or 'c' to cancel): 6
 
-Enter file name to save as (press Enter for 'Example Video'): my_video
+Enter file name to save as (press Enter for 'Example Video', 'b' to go back, or 'c' to cancel): my_video
 ```
 
 Your downloaded file will be saved in `Saved Videos/my_video.mp4`.

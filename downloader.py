@@ -46,6 +46,21 @@ VERSION_RE = re.compile(
     re.IGNORECASE,
 )
 
+CANCEL_COMMANDS = {"c", "cancel", "q", "quit", "exit"}
+BACK_COMMANDS = {"b", "back"}
+
+
+class DownloadCancelled(Exception):
+    """Raised when the user cancels or aborts the current download session."""
+
+    def __init__(self, cleaned_files: int = 0) -> None:
+        super().__init__("Download cancelled")
+        self.cleaned_files = cleaned_files
+
+
+class StepBack(Exception):
+    """Raised when the user chooses to return to the previous selection step."""
+
 
 def _import_yt_dlp() -> Any | None:
     """Import yt_dlp lazily so dependency checks and upgrades can run first."""
@@ -906,24 +921,54 @@ def build_format_groups(
     return groups
 
 
-def prompt_choice(prompt_text: str, count: int) -> int:
-    """Prompt the user to pick a 1-based index from 1..count."""
+def prompt_choice(
+    prompt_text: str,
+    count: int,
+    allow_cancel: bool = True,
+    allow_back: bool = False,
+) -> int:
+    """Prompt the user to pick a 1-based index from 1..count, or cancel/go back."""
     while True:
         raw = input(prompt_text).strip()
+        lower = raw.lower()
+        if allow_cancel and lower in CANCEL_COMMANDS:
+            raise DownloadCancelled()
+        if allow_back and lower in BACK_COMMANDS:
+            raise StepBack()
         if raw.isdigit():
             idx = int(raw)
             if 1 <= idx <= count:
                 return idx - 1
-        print(f"Please enter a number between 1 and {count}.")
+        hints = [f"a number between 1 and {count}"]
+        if allow_back:
+            hints.append("'b' to go back")
+        if allow_cancel:
+            hints.append("'c' to cancel")
+        print(f"Please enter {', '.join(hints)}.")
 
 
-def prompt_filename(default_title: str, ext: str) -> str:
+def prompt_filename(
+    default_title: str,
+    ext: str,
+    allow_cancel: bool = True,
+    allow_back: bool = False,
+) -> str:
     """Ask the user for the output filename (without extension) and sanitize it."""
     default_clean = sanitize_filename(default_title)
+    extras: list[str] = [f"press Enter for '{default_clean}'"]
+    if allow_back:
+        extras.append("'b' to go back")
+    if allow_cancel:
+        extras.append("'c' to cancel")
+    hint_str = ", ".join(extras)
+
     while True:
-        raw = input(
-            f"\nEnter file name to save as (press Enter for '{default_clean}'): "
-        ).strip()
+        raw = input(f"\nEnter file name to save as ({hint_str}): ").strip()
+        lower = raw.lower()
+        if allow_cancel and lower in CANCEL_COMMANDS:
+            raise DownloadCancelled()
+        if allow_back and lower in BACK_COMMANDS:
+            raise StepBack()
 
         chosen = default_clean if not raw else raw
         # Strip trailing extension if the user typed it manually (e.g. "song.mp3")
@@ -934,13 +979,36 @@ def prompt_filename(default_title: str, ext: str) -> str:
         target_path = SAVE_DIR / f"{clean_name}.{ext}"
 
         if target_path.exists():
-            answer = input(
-                f"'{target_path.name}' already exists in 'Saved Videos'. Overwrite? (y/n): "
-            ).strip().lower()
+            overwrite_prompt = (
+                f"'{target_path.name}' already exists in 'Saved Videos'. "
+                "Overwrite? (y/n/c to cancel): "
+                if allow_cancel
+                else f"'{target_path.name}' already exists in 'Saved Videos'. Overwrite? (y/n): "
+            )
+            answer = input(overwrite_prompt).strip().lower()
+            if allow_cancel and answer in CANCEL_COMMANDS:
+                raise DownloadCancelled()
             if answer not in ("y", "yes"):
                 continue
 
         return clean_name
+
+
+def _cleanup_partial_files(filename_stem: str, before_files: set[Path]) -> int:
+    """Remove newly created partial/temp files left by a cancelled download."""
+    removed = 0
+    if not SAVE_DIR.exists():
+        return 0
+    for path in list(SAVE_DIR.iterdir()):
+        if path in before_files or not path.is_file():
+            continue
+        if path.name.startswith(f"{filename_stem}."):
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def make_progress_hook():
@@ -1016,6 +1084,7 @@ def download_selection(
         )
 
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
+    before_files = set(SAVE_DIR.iterdir())
     outtmpl = str(SAVE_DIR / f"{filename_stem}.%(ext)s")
 
     ydl_opts: dict[str, Any] = {
@@ -1048,9 +1117,16 @@ def download_selection(
     elif "+" in quality.format_spec:
         ydl_opts["merge_output_format"] = quality.output_ext
 
-    print(f"\nDownloading '{filename_stem}.{quality.output_ext}' ({quality.label})...")
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    print(
+        f"\nDownloading '{filename_stem}.{quality.output_ext}' ({quality.label})... "
+        "(Press Ctrl+C to cancel)"
+    )
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+    except KeyboardInterrupt as exc:
+        cleaned = _cleanup_partial_files(filename_stem, before_files)
+        raise DownloadCancelled(cleaned_files=cleaned) from exc
 
     expected_path = SAVE_DIR / f"{filename_stem}.{quality.output_ext}"
     if expected_path.exists():
@@ -1069,9 +1145,12 @@ def run_once(
     if not url or url.lower() in ("q", "quit", "exit"):
         return False
 
-    print("\nFetching video information...")
+    print("\nFetching video information... (Press Ctrl+C to cancel)")
     try:
         info = fetch_video_info(url, js_runtimes=js_runtimes)
+    except KeyboardInterrupt:
+        print("\nDownload cancelled.")
+        return True
     except Exception as exc:
         print(f"Failed to fetch video info: {exc}")
         return True
@@ -1091,30 +1170,63 @@ def run_once(
         print("No downloadable formats were found for this video.")
         return True
 
-    # Step 1: Display and choose format
-    print("\nAvailable Formats:")
-    for idx, group in enumerate(groups, start=1):
-        print(f"  {idx}. {group.ext:<5} ({group.kind:<13}) - {group.summary}")
+    selected_group: FormatGroup | None = None
+    selected_quality: QualityOption | None = None
+    filename_stem = ""
 
-    format_idx = prompt_choice(f"\nSelect a format (1-{len(groups)}): ", len(groups))
-    selected_group = groups[format_idx]
+    try:
+        while True:
+            # Step 1: Display and choose format
+            if selected_group is None:
+                print("\nAvailable Formats:")
+                for idx, group in enumerate(groups, start=1):
+                    print(f"  {idx}. {group.ext:<5} ({group.kind:<13}) - {group.summary}")
 
-    # Step 2: Display and choose quality (lowest -> highest)
-    print(
-        f"\nAvailable Qualities for {selected_group.ext.upper()} "
-        f"({selected_group.kind}) [lowest -> highest]:"
-    )
-    for idx, q in enumerate(selected_group.qualities, start=1):
-        print(f"  {idx}. {q.label:<10} ({q.details})")
+                format_idx = prompt_choice(
+                    f"\nSelect a format (1-{len(groups)}, or 'c' to cancel): ",
+                    len(groups),
+                    allow_cancel=True,
+                )
+                selected_group = groups[format_idx]
 
-    quality_idx = prompt_choice(
-        f"\nSelect a quality (1-{len(selected_group.qualities)}): ",
-        len(selected_group.qualities),
-    )
-    selected_quality = selected_group.qualities[quality_idx]
+            # Step 2: Display and choose quality (lowest -> highest)
+            if selected_quality is None:
+                print(
+                    f"\nAvailable Qualities for {selected_group.ext.upper()} "
+                    f"({selected_group.kind}) [lowest -> highest]:"
+                )
+                for idx, q in enumerate(selected_group.qualities, start=1):
+                    print(f"  {idx}. {q.label:<10} ({q.details})")
 
-    # Step 3: Ask for the file name
-    filename_stem = prompt_filename(title, selected_quality.output_ext)
+                try:
+                    quality_idx = prompt_choice(
+                        f"\nSelect a quality (1-{len(selected_group.qualities)}, "
+                        "'b' to go back, or 'c' to cancel): ",
+                        len(selected_group.qualities),
+                        allow_cancel=True,
+                        allow_back=True,
+                    )
+                except StepBack:
+                    selected_group = None
+                    continue
+                selected_quality = selected_group.qualities[quality_idx]
+
+            # Step 3: Ask for the file name
+            try:
+                filename_stem = prompt_filename(
+                    title,
+                    selected_quality.output_ext,
+                    allow_cancel=True,
+                    allow_back=True,
+                )
+            except StepBack:
+                selected_quality = None
+                continue
+
+            break
+    except (DownloadCancelled, KeyboardInterrupt):
+        print("\nDownload cancelled.")
+        return True
 
     # Step 4: Download to "Saved Videos"
     try:
@@ -1124,6 +1236,13 @@ def run_once(
             url, selected_quality, filename_stem, ffmpeg_path, js_runtimes=js_runtimes
         )
         print(f"\nSaved successfully to:\n  {saved_path}")
+    except DownloadCancelled as exc:
+        if exc.cleaned_files:
+            print("\n\nDownload cancelled. Partial files cleaned up.")
+        else:
+            print("\n\nDownload cancelled.")
+    except KeyboardInterrupt:
+        print("\n\nDownload cancelled.")
     except Exception as exc:
         print(f"\nDownload failed: {exc}")
 
@@ -1180,7 +1299,7 @@ def main() -> None:
             if again not in ("y", "yes"):
                 print("\nGoodbye!")
                 break
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, EOFError):
             print("\n\nCancelled. Goodbye!")
             break
 
