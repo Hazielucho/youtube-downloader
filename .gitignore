@@ -1,0 +1,36 @@
+# Downloaded media (auto-created by downloader.py)
+Saved Videos/
+*.part
+*.ytdl
+*.temp
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+
+# Editor / IDE settings
+.vscode/
+.idea/
+.vs/
+*.suo
+*.user
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

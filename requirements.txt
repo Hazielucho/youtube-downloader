@@ -1,0 +1,2 @@
+yt-dlp[default,deno]>=2026.1.0
+imageio-ffmpeg>=0.5.1
