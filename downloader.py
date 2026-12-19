@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import urllib.error
@@ -338,8 +339,27 @@ def _get_parent_specifier(
     return ""
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    """Create a verified SSLContext using certifi or system CA certs (fixes macOS Python.org SSL)."""
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+
+    if sys.platform == "darwin":
+        macos_cert = Path("/etc/ssl/cert.pem")
+        if macos_cert.exists():
+            return ssl.create_default_context(cafile=str(macos_cert))
+
+    return ssl.create_default_context()
+
+
 def fetch_latest_pypi_version(
-    package_name: str, timeout: float = PYPI_TIMEOUT_SECONDS
+    package_name: str,
+    timeout: float = PYPI_TIMEOUT_SECONDS,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> str | None:
     """Query PyPI JSON API for the latest published version of a package."""
     url = f"https://pypi.org/pypi/{package_name}/json"
@@ -350,8 +370,9 @@ def fetch_latest_pypi_version(
             "User-Agent": "youtube-terminal-downloader/1.0",
         },
     )
+    context = ssl_context or _build_ssl_context()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             version = data.get("info", {}).get("version")
             return str(version) if version else None
