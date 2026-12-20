@@ -19,7 +19,7 @@ A lightweight, interactive Python terminal tool for downloading YouTube videos a
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/<your-username>/youtube-downloader.git
+   git clone https://github.com/Hazielucho/youtube-downloader.git
    cd youtube-downloader
    ```
 
